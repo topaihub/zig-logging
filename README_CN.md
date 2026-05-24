@@ -177,7 +177,7 @@ logging.create(allocator, .{
         .color_mode = .auto,     //   auto / always / never
         .stream_routing = .split, //   split / stdout / stderr
     },
-    .trace_console = .{          // trace 格式控制台（可选，和 console 二选一）
+    .trace_console = .{          // trace 格式控制台（可选，可与 console 共存）
         .color_mode = .auto,     //   auto / always / never
     },
     .file = .{                   // JSON Lines 文件（可选）
@@ -198,6 +198,22 @@ logging.create(allocator, .{
     .trace_provider = provider,  // TraceContext 提供者（可选）
 });
 ```
+
+## API 层次
+
+库有三个使用层级：
+
+**第一层 — 高级配置（大多数用户从这里开始）**
+
+`logging.create()` 一行构建完整配置的 `ManagedLogger`。处理 sink 分配、组合和生命周期。推荐入口。
+
+**第二层 — 运行时日志 API**
+
+`Logger`、`SubsystemLogger` 和 `LogField` 是运行时接口。创建子 logger、附加字段、按级别输出。在 `create()` 返回后使用。
+
+**第三层 — Sink 开发（高级）**
+
+实现 `LogSink.VTable` 添加自定义输出目标。完整模板和契约见 `references/sink-pattern.md`。
 
 ## 日志 API
 
@@ -247,7 +263,9 @@ src/
 │   ├── record.zig  LogRecord, LogField
 │   └── redact.zig  脱敏工具
 ├── sinks/          可插拔 sink 实现
-│   ├── console.zig
+│   ├── console.zig         ← sink 状态 + 委托壳
+│   ├── console_render.zig  ← 纯格式化（pretty/compact/json）
+│   ├── console_emit.zig    ← stdout/stderr 路由
 │   ├── jsonl_file.zig
 │   ├── rotating_file.zig   ← 按日滚动 + 按大小分文件
 │   ├── memory.zig          ← 测试用
@@ -256,9 +274,10 @@ src/
 │       ├── console.zig     ← trace 格式控制台
 │       ├── text_file.zig   ← trace 格式文件
 │       └── formatter.zig
-├── config.zig      ← logging.create() 一行配置入口
-├── logger.zig      Logger + SubsystemLogger
-└── root.zig        导出
+├── config.zig              ← logging.create() 一行配置入口
+├── config_validation.zig   ← 在分配前验证 LogConfig
+├── logger.zig              Logger + SubsystemLogger
+└── root.zig                导出
 ```
 
 ## 构建
