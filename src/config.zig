@@ -14,6 +14,7 @@ const sink_impls = struct {
     const multi = @import("sinks/multi.zig");
 };
 const logger_mod = @import("logger.zig");
+const config_validation = @import("config_validation.zig");
 
 pub const LogLevel = core.level.LogLevel;
 pub const LogSink = core.sink.LogSink;
@@ -28,7 +29,7 @@ pub const LogConfig = struct {
     level: LogLevel = .info,
     /// 控制台输出
     console: ?ConsoleConfig = null,
-    /// trace 格式控制台（和 console 二选一）
+    /// trace 格式控制台（可与 console 共存，通过 MultiSink 组合）
     trace_console: ?TraceConsoleConfig = null,
     /// JSON Lines 文件
     file: ?FileConfig = null,
@@ -118,6 +119,8 @@ pub const ManagedLogger = struct {
 /// log.info("started", &.{});
 /// ```
 pub fn create(allocator: std.mem.Allocator, config: LogConfig) !ManagedLogger {
+    try config_validation.validate(config);
+
     var managed = ManagedLogger{
         .logger = undefined,
         .allocator = allocator,

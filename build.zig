@@ -24,6 +24,18 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run library tests");
     test_step.dependOn(&run_tests.step);
 
+    // Behavioral tests (tests/ directory)
+    const matrix_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/create_matrix_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zig-logging", .module = logging_module }},
+        }),
+    });
+    const run_matrix_tests = b.addRunArtifact(matrix_tests);
+    test_step.dependOn(&run_matrix_tests.step);
+
     // 示例：basic
     const example = b.addExecutable(.{
         .name = "example",

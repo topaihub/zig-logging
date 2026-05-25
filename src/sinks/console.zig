@@ -2,6 +2,8 @@ const std = @import("std");
 const level_model = @import("../core/level.zig");
 const record_model = @import("../core/record.zig");
 const sink_model = @import("../core/sink.zig");
+const console_render = @import("console_render.zig");
+const console_emit = @import("console_emit.zig");
 
 pub const LogLevel = level_model.LogLevel;
 pub const LogField = record_model.LogField;
@@ -9,25 +11,15 @@ pub const LogFieldValue = record_model.LogFieldValue;
 pub const LogRecord = record_model.LogRecord;
 pub const LogSink = sink_model.LogSink;
 
-pub const ConsoleStyle = enum {
-    pretty,
-    compact,
-    json,
-};
-
-pub const ConsoleColorMode = enum {
-    auto,
-    always,
-    never,
-};
+pub const ConsoleStyle = console_render.ConsoleStyle;
+pub const ConsoleColorMode = console_render.ConsoleColorMode;
+pub const EmitFn = console_emit.EmitFn;
 
 pub const ConsoleStreamRouting = enum {
     split,
     stdout,
     stderr,
 };
-
-pub const EmitFn = *const fn (ctx: *anyopaque, to_stderr: bool, bytes: []const u8) anyerror!void;
 
 pub const ConsoleSink = struct {
     min_level: LogLevel = .info,
@@ -101,83 +93,33 @@ pub const ConsoleSink = struct {
         defer threaded.deinit();
         const io = threaded.io();
 
+        const use_ansi = self.shouldUseAnsi(io, to_stderr);
+
+        // Render into buffer
         var rendered: std.ArrayListUnmanaged(u8) = .empty;
         defer rendered.deinit(std.heap.page_allocator);
-
-        self.renderRecord(record, &rendered, io, to_stderr) catch {
+        rendered.ensureTotalCapacity(std.heap.page_allocator, 4096) catch {
             self.degraded = true;
             self.dropped_records += 1;
             return;
         };
 
-        self.emit(io, to_stderr, rendered.items) catch {
+        var writer = std.Io.Writer.fromArrayList(&rendered);
+
+        console_render.render(&writer, self.style, use_ansi, record) catch {
+            self.degraded = true;
+            self.dropped_records += 1;
+            return;
+        };
+
+        // Get the written content back from the writer
+        const list = writer.toArrayList();
+
+        // Emit rendered bytes
+        console_emit.emit(io, self.emitter_ctx, self.emitter_fn, to_stderr, list.items) catch {
             self.degraded = true;
             self.dropped_records += 1;
         };
-    }
-
-    fn renderRecord(self: *Self, record: *const LogRecord, buffer: *std.ArrayListUnmanaged(u8), io: std.Io, to_stderr: bool) !void {
-        var temp = std.array_list.Managed(u8).init(std.heap.page_allocator);
-        errdefer temp.deinit();
-        // 预分配足够的容量（4KB 应该足够大多数日志消息）
-        try temp.ensureTotalCapacity(4096);
-        var unmanaged = temp.moveToUnmanaged();
-        var writer = std.Io.Writer.fromArrayList(&unmanaged);
-
-        switch (self.style) {
-            .json => {
-                try record.writeJson(&writer);
-            },
-            .compact => {
-                const use_ansi = self.shouldUseAnsi(io, to_stderr);
-                try writer.writeByte('[');
-                try writeCompactLevel(&writer, record.level, use_ansi);
-                try writer.writeAll("] ");
-                try writer.print("{s}: {s}", .{ record.subsystem, record.message });
-                try appendContext(&writer, record);
-                try appendFieldPairs(&writer, record.fields);
-            },
-            .pretty => {
-                const use_ansi = self.shouldUseAnsi(io, to_stderr);
-                const ts = try formatPrettyTimestamp(std.heap.page_allocator, record.ts_unix_ms);
-                defer std.heap.page_allocator.free(ts);
-                try writer.print("{s} ", .{ts});
-                try writePrettyLevel(&writer, record.level, use_ansi);
-                try writer.writeByte(' ');
-                if (!try renderPrettyTyped(&writer, record) and !try renderPrettyRequestSpan(&writer, record) and !try renderPrettyMethodTrace(&writer, record) and !try renderPrettyStepSpan(&writer, record)) {
-                    try writer.print("{s}: {s}", .{ record.subsystem, record.message });
-                    try appendContext(&writer, record);
-                    try appendFieldPairs(&writer, record.fields);
-                }
-            },
-        }
-
-        try writer.writeByte('\n');
-        // 从 writer 中获取结果并转换为 unmanaged
-        const result = writer.toArrayList();
-        buffer.* = .{
-            .items = result.items,
-            .capacity = result.capacity,
-        };
-    }
-
-    fn emit(self: *Self, io: std.Io, to_stderr: bool, bytes: []const u8) !void {
-        if (self.emitter_fn) |emit_fn| {
-            return emit_fn(self.emitter_ctx.?, to_stderr, bytes);
-        }
-
-        var local_buffer: [4096]u8 = undefined;
-        if (to_stderr) {
-            var stderr_file = std.Io.File.stderr();
-            var stderr_writer = stderr_file.writer(io, &local_buffer);
-            try stderr_writer.interface.writeAll(bytes);
-            try stderr_writer.interface.flush();
-        } else {
-            var stdout_file = std.Io.File.stdout();
-            var stdout_writer = stdout_file.writer(io, &local_buffer);
-            try stdout_writer.interface.writeAll(bytes);
-            try stdout_writer.interface.flush();
-        }
     }
 
     fn shouldUseAnsi(self: *Self, io: std.Io, to_stderr: bool) bool {
@@ -185,7 +127,7 @@ pub const ConsoleSink = struct {
             std.Io.File.stderr().isTty(io) catch false
         else
             std.Io.File.stdout().isTty(io) catch false;
-        return ansiEnabledForMode(self.color_mode, is_terminal);
+        return console_render.ansiEnabledForMode(self.color_mode, is_terminal);
     }
 
     fn writeErased(ptr: *anyopaque, record: *const LogRecord) void {
@@ -207,252 +149,6 @@ pub const ConsoleSink = struct {
         return "console";
     }
 };
-
-fn renderPrettyTyped(writer: *std.Io.Writer, record: *const LogRecord) !bool {
-    return switch (record.kind) {
-        .request => try renderPrettyRequestSpan(writer, record),
-        .method => try renderPrettyMethodTrace(writer, record),
-        .step => try renderPrettyStepSpan(writer, record),
-        .summary => false,
-        .generic => false,
-    };
-}
-
-fn appendContext(writer: *std.Io.Writer, record: *const LogRecord) !void {
-    if (record.trace_id) |trace_id| {
-        try writer.print(" trace={s}", .{trace_id});
-    }
-    if (record.request_id) |request_id| {
-        try writer.print(" request={s}", .{request_id});
-    }
-    if (record.error_code) |error_code| {
-        try writer.print(" error_code={s}", .{error_code});
-    }
-    if (record.duration_ms) |duration_ms| {
-        try writer.print(" duration_ms={d}", .{duration_ms});
-    }
-}
-
-fn renderPrettyRequestSpan(writer: *std.Io.Writer, record: *const LogRecord) !bool {
-    if (!std.mem.eql(u8, record.subsystem, "request")) return false;
-
-    const trace_id = record.trace_id orelse return false;
-    const method = fieldString(record.fields, "method") orelse return false;
-    const path = fieldString(record.fields, "path") orelse return false;
-    const query = fieldString(record.fields, "query");
-
-    try writer.print("request{{trace_id={s}", .{trace_id});
-    if (record.request_id) |request_id| {
-        try writer.print(" request_id={s}", .{request_id});
-    }
-    try writer.print(" method={s} path={s}", .{ method, path });
-    if (query) |value| {
-        try writer.print(" query={s}", .{value});
-    }
-    try writer.print("}}: {s}", .{record.message});
-    if (record.error_code) |error_code| {
-        try writer.print(" error_code={s}", .{error_code});
-    }
-    if (record.duration_ms) |duration_ms| {
-        try writer.print(" duration_ms={d}", .{duration_ms});
-    }
-    try appendFieldPairsSkipping(writer, record.fields, &.{ "method", "path", "query" });
-    return true;
-}
-
-fn renderPrettyStepSpan(writer: *std.Io.Writer, record: *const LogRecord) !bool {
-    const step = fieldString(record.fields, "step") orelse return false;
-    if (!std.mem.eql(u8, record.message, "Step started") and !std.mem.eql(u8, record.message, "Step completed")) return false;
-
-    try writer.print("{s}{{step={s}}}: {s}", .{ record.subsystem, step, record.message });
-    try appendContext(writer, record);
-    try appendFieldPairsSkipping(writer, record.fields, &.{"step"});
-    return true;
-}
-
-fn renderPrettyMethodTrace(writer: *std.Io.Writer, record: *const LogRecord) !bool {
-    if (!std.mem.eql(u8, record.subsystem, "method")) return false;
-    const method = fieldString(record.fields, "method") orelse return false;
-    if (!(std.mem.eql(u8, record.message, "ENTRY") or std.mem.eql(u8, record.message, "EXIT") or std.mem.eql(u8, record.message, "ERROR"))) return false;
-
-    if (record.trace_id) |trace_id| {
-        try writer.print("TraceId:{s}|{s}|{s}", .{ trace_id, record.message, method });
-    } else {
-        try writer.print("{s}|{s}", .{ record.message, method });
-    }
-    try appendFieldPairsSkipping(writer, record.fields, &.{"method"});
-    return true;
-}
-
-fn fieldString(fields: []const LogField, key: []const u8) ?[]const u8 {
-    for (fields) |field| {
-        if (!std.mem.eql(u8, field.key, key)) continue;
-        return switch (field.value) {
-            .string => |text| text,
-            else => null,
-        };
-    }
-    return null;
-}
-
-fn prettyLevelText(level: LogLevel) []const u8 {
-    return switch (level) {
-        .trace => "TRACE",
-        .debug => "DEBUG",
-        .info => "INFO",
-        .warn => "WARN",
-        .@"error" => "ERROR",
-        .fatal => "FATAL",
-        .silent => "SILENT",
-    };
-}
-
-fn ansiEnabledForMode(mode: ConsoleColorMode, is_terminal: bool) bool {
-    return switch (mode) {
-        .auto => is_terminal,
-        .always => true,
-        .never => false,
-    };
-}
-
-fn ansiLevelStart(level: LogLevel) []const u8 {
-    return switch (level) {
-        .trace, .silent => "\x1b[90m",
-        .debug => "\x1b[34m",
-        .info => "\x1b[32m",
-        .warn => "\x1b[33m",
-        .@"error", .fatal => "\x1b[31m",
-    };
-}
-
-fn writePrettyLevel(writer: *std.Io.Writer, level: LogLevel, use_ansi: bool) !void {
-    if (use_ansi) try writer.writeAll(ansiLevelStart(level));
-    try writer.print("{s: >5}", .{prettyLevelText(level)});
-    if (use_ansi) try writer.writeAll("\x1b[0m");
-}
-
-fn writeCompactLevel(writer: *std.Io.Writer, level: LogLevel, use_ansi: bool) !void {
-    if (use_ansi) try writer.writeAll(ansiLevelStart(level));
-    try writer.writeAll(level.asText());
-    if (use_ansi) try writer.writeAll("\x1b[0m");
-}
-
-fn formatPrettyTimestamp(allocator: std.mem.Allocator, ts_unix_ms: i64) ![]u8 {
-    const seconds = @divFloor(ts_unix_ms, 1000);
-    const millis = @mod(ts_unix_ms, 1000);
-    const epoch_seconds: u64 = @intCast(seconds);
-    const day_seconds = 86_400;
-    const days_since_epoch = @divFloor(epoch_seconds, day_seconds);
-    const secs_of_day = epoch_seconds % day_seconds;
-
-    const date = civilFromDays(@as(i64, @intCast(days_since_epoch)));
-    const hour = secs_of_day / 3600;
-    const minute = (secs_of_day % 3600) / 60;
-    const second = secs_of_day % 60;
-
-    var managed = std.array_list.Managed(u8).init(allocator);
-    try managed.ensureTotalCapacity(64); // 预分配足够容量用于时间戳格式化
-    var buf = managed.moveToUnmanaged();
-    defer buf.deinit(allocator);
-    var writer = std.Io.Writer.fromArrayList(&buf);
-
-    const year: u64 = @intCast(date.year);
-    const month: u8 = date.month;
-    const day: u8 = date.day;
-    try appendPaddedUnsigned(&writer, year, 4);
-    try writer.writeByte('-');
-    try appendPaddedUnsigned(&writer, month, 2);
-    try writer.writeByte('-');
-    try appendPaddedUnsigned(&writer, day, 2);
-    try writer.writeByte('T');
-    try appendPaddedUnsigned(&writer, hour, 2);
-    try writer.writeAll(":");
-    try appendPaddedUnsigned(&writer, minute, 2);
-    try writer.writeAll(":");
-    try appendPaddedUnsigned(&writer, second, 2);
-    try writer.writeAll(".");
-    try appendPaddedUnsigned(&writer, millis, 3);
-    try writer.writeByte('Z');
-
-    // 获取写入的数据
-    const list = writer.toArrayList();
-    return allocator.dupe(u8, list.items);
-}
-
-const CivilDate = struct {
-    year: i64,
-    month: u8,
-    day: u8,
-};
-
-fn civilFromDays(z: i64) CivilDate {
-    const z_adj = z + 719468;
-    const era = @divFloor(if (z_adj >= 0) z_adj else z_adj - 146096, 146097);
-    const doe = z_adj - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const y = yoe + era * 400;
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m: i64 = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
-    return .{
-        .year = y + (if (m <= 2) @as(i64, 1) else @as(i64, 0)),
-        .month = @intCast(m),
-        .day = @intCast(d),
-    };
-}
-
-fn appendPaddedUnsigned(writer: *std.Io.Writer, value: anytype, width: usize) !void {
-    var buffer: [20]u8 = undefined;
-    var current = @as(u64, @intCast(value));
-    var index: usize = buffer.len;
-
-    if (current == 0) {
-        index -= 1;
-        buffer[index] = '0';
-    } else {
-        while (current > 0) {
-            index -= 1;
-            buffer[index] = @as(u8, @intCast('0' + (current % 10)));
-            current /= 10;
-        }
-    }
-
-    const digits = buffer.len - index;
-    var pad: usize = width;
-    while (pad > digits) : (pad -= 1) {
-        try writer.writeByte('0');
-    }
-    try writer.writeAll(buffer[index..]);
-}
-
-fn appendFieldPairs(writer: anytype, fields: []const LogField) !void {
-    for (fields) |field| {
-        try writer.print(" {s}=", .{field.key});
-        try appendFieldValue(writer, field.value);
-    }
-}
-
-fn appendFieldPairsSkipping(writer: anytype, fields: []const LogField, skipped: []const []const u8) !void {
-    field_loop: for (fields) |field| {
-        for (skipped) |key| {
-            if (std.mem.eql(u8, field.key, key)) continue :field_loop;
-        }
-        try writer.print(" {s}=", .{field.key});
-        try appendFieldValue(writer, field.value);
-    }
-}
-
-fn appendFieldValue(writer: anytype, value: LogFieldValue) !void {
-    switch (value) {
-        .string => |text| try writer.print("\"{s}\"", .{text}),
-        .int => |number| try writer.print("{}", .{number}),
-        .uint => |number| try writer.print("{}", .{number}),
-        .float => |number| try writer.print("{}", .{number}),
-        .bool => |flag| try writer.writeAll(if (flag) "true" else "false"),
-        .null => try writer.writeAll("null"),
-    }
-}
 
 test "console sink split routing keeps stdout and stderr separated" {
     const Capture = struct {
@@ -673,10 +369,10 @@ test "console sink colors level tokens in always mode" {
 }
 
 test "console color mode auto follows terminal state" {
-    try std.testing.expect(ansiEnabledForMode(.always, false));
-    try std.testing.expect(!ansiEnabledForMode(.never, true));
-    try std.testing.expect(ansiEnabledForMode(.auto, true));
-    try std.testing.expect(!ansiEnabledForMode(.auto, false));
+    try std.testing.expect(console_render.ansiEnabledForMode(.always, false));
+    try std.testing.expect(!console_render.ansiEnabledForMode(.never, true));
+    try std.testing.expect(console_render.ansiEnabledForMode(.auto, true));
+    try std.testing.expect(!console_render.ansiEnabledForMode(.auto, false));
 }
 
 test "console sink pretty renders request span style" {

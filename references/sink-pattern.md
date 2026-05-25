@@ -135,3 +135,32 @@ test "udp sink implements LogSink interface" {
 - [ ] 有 `deinit` 释放所有分配的资源
 - [ ] root.zig 中注册了导出
 - [ ] 至少一个测试验证接口实现
+
+## 内置 Sink 选择指南
+
+| Sink | 用途 |
+|------|------|
+| `Console` | 终端人类可读输出（pretty/compact/json） |
+| `TraceConsole` | 终端结构化 trace 格式 |
+| `JsonlFile` | 机器可读 JSON Lines 文件 |
+| `TraceTextFile` | 结构化 trace 格式写入文件 |
+| `RotatingFile` | 按日滚动 + 按大小分文件 |
+| `Memory` | 测试用 — 在内存中捕获记录 |
+| `Multi` | 组合多个 sink 为一个（`logging.create()` 配置多个 sink 时自动创建） |
+
+选择建议：
+
+- **CLI 应用** → Console（pretty 或 compact）
+- **需要 trace 格式** → TraceConsole
+- **日志需要被外部工具解析** → JsonlFile
+- **长期运行服务** → RotatingFile
+- **同时输出多个目标** → 配置多个 sink，`create()` 自动用 Multi 组合
+- **以上都不满足** → 实现自定义 sink
+
+## 关键契约
+
+1. `write()` 不得 panic — 出错时优雅降级
+2. `write()` 必须线程安全（使用 mutex 或原子操作）
+3. `deinit()` 必须释放所有持有的资源
+4. `flush()` 确保缓冲数据写入目标
+5. `name()` 返回标识 sink 类型的静态字符串

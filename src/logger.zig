@@ -143,8 +143,17 @@ pub const SubsystemLogger = struct {
     default_field_count: usize = 0,
 
     const Self = @This();
+
+    /// Maximum byte length for a subsystem name (including nested separators).
+    /// Names exceeding this limit are truncated and the truncation counter is incremented.
     const max_subsystem_len = 128;
+
+    /// Maximum number of default fields that can be attached via `withField`/`withFields`.
+    /// Fields beyond this limit are dropped and the dropped_default_fields counter is incremented.
     const max_default_fields = 8;
+
+    /// Maximum total fields (default + runtime) per log emission.
+    /// Runtime fields beyond this budget are dropped and the dropped_runtime_fields counter is incremented.
     const max_combined_fields = 16;
 
     pub fn init(logger: *Logger, subsystem_name: []const u8) Self {

@@ -177,7 +177,7 @@ logging.create(allocator, .{
         .color_mode = .auto,     //   auto / always / never
         .stream_routing = .split, //   split / stdout / stderr
     },
-    .trace_console = .{          // Trace format console (optional, mutually exclusive with console)
+    .trace_console = .{          // Trace format console (optional, may coexist with console)
         .color_mode = .auto,     //   auto / always / never
     },
     .file = .{                   // JSON Lines file (optional)
@@ -198,6 +198,22 @@ logging.create(allocator, .{
     .trace_provider = provider,  // TraceContext provider (optional)
 });
 ```
+
+## API Tiers
+
+The library has three usage levels:
+
+**Tier 1 — High-level config (most users start here)**
+
+`logging.create()` builds a fully configured `ManagedLogger` in one call. Handles sink allocation, composition, and lifecycle. This is the recommended entry point.
+
+**Tier 2 — Runtime logging API**
+
+`Logger`, `SubsystemLogger`, and `LogField` are the runtime interface. Create child loggers, attach fields, emit at levels. Used after `create()` returns.
+
+**Tier 3 — Sink authoring (advanced)**
+
+Implement `LogSink.VTable` to add custom output targets. See `references/sink-pattern.md` for the full template and contracts.
 
 ## Logging API
 
@@ -247,7 +263,9 @@ src/
 │   ├── record.zig  LogRecord, LogField
 │   └── redact.zig  Redaction utilities
 ├── sinks/          Pluggable sink implementations
-│   ├── console.zig
+│   ├── console.zig         ← sink state + delegation shell
+│   ├── console_render.zig  ← pure formatting (pretty/compact/json)
+│   ├── console_emit.zig    ← stdout/stderr routing
 │   ├── jsonl_file.zig
 │   ├── rotating_file.zig   ← daily rotation + size-based splitting
 │   ├── memory.zig          ← for testing
@@ -256,9 +274,10 @@ src/
 │       ├── console.zig     ← trace format console
 │       ├── text_file.zig   ← trace format file
 │       └── formatter.zig
-├── config.zig      ← logging.create() one-line config entry point
-├── logger.zig      Logger + SubsystemLogger
-└── root.zig        Exports
+├── config.zig              ← logging.create() one-line config entry point
+├── config_validation.zig   ← validates LogConfig before allocation
+├── logger.zig              Logger + SubsystemLogger
+└── root.zig                Exports
 ```
 
 ## Build
