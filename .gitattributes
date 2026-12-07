@@ -1,2 +1,9 @@
-*.zig text eol=lf
-*.zon text eol=lf
+# 统一使用 LF：Zig 源码、构建脚本与文档
+* text=auto eol=lf
+
+# 二进制文件不做转换
+*.png binary
+*.jpg binary
+*.ico binary
+*.exe binary
+*.pdb binary
