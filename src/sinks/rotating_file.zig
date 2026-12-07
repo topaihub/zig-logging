@@ -27,7 +27,7 @@ pub const RotatingFileSink = struct {
     allocator: std.mem.Allocator,
     config: RotatingFileSinkConfig,
     mutex: std.atomic.Mutex = .unlocked,
-    current_date: [10]u8 = .{0} ** 10,
+    current_date: [10]u8 = @splat(0),
     current_file: ?std.Io.File = null,
     current_size: u64 = 0,
     current_part: u32 = 0,

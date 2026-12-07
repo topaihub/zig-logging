@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     run_example.step.dependOn(&install_example.step);
     b.step("run-example", "Run basic example").dependOn(&run_example.step);
 
-    const release_dep = b.dependency("zig-release", .{});
-    const zig_release = @import("zig-release");
-    zig_release.addReleaseStep(b, release_dep, .{});
+    // Zig 0.17.1 升级：`zig-release` 依赖使用已移除的 `b.args`，
+    // 且它与日志库本身无关（只提供发布步骤），因此暂时停用。
+    // 恢复条件：上游 zig-release 支持 0.17.1。
 }
